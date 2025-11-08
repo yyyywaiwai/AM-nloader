@@ -1,7 +1,7 @@
 # Telegram Apple Music Downloader Bot
 
 `python-telegram-bot` と `gamdl` を組み合わせて Apple Music の音源を Telegram チャットへ直接アップロードするボットです。  
-ディレクトリ名は `amnloader-telegrambot/` に変更されています（Python モジュールは `amnloader_telegrambot`）。
+ディレクトリ名／Python モジュール名はどちらも `amnloader_telegrambot` です。
 
 ## 前提条件
 
@@ -16,7 +16,7 @@
 cd /path/to/AM-nloader/gamdl
 python -m venv .venv
 source .venv/bin/activate
-pip install -r amnloader-telegrambot/requirements.txt
+pip install -r amnloader_telegrambot/requirements.txt
 ```
 
 環境変数を設定します。（必要に応じてシェルの rc や systemd へ記述してください）
