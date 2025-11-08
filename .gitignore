@@ -1,0 +1,22 @@
+# macOS clutter
+.DS_Store
+
+# Python bytecode / caches
+__pycache__/
+*.py[cod]
+
+# Virtual environments
+.env/
+.venv/
+env/
+venv/
+
+# Generated artifacts
+downloads/
+tmp/
+gamdl/
+
+# Secrets
+.env
+**/.env
+cookies.txt
