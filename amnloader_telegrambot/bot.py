@@ -52,6 +52,8 @@ class DownloadSession:
     artwork_thumb_cache: bytes | None = None
     artwork_thumb_url: str | None = None
     search_type: str = "track"
+    download_total: int = 0
+    download_completed: int = 0
 
 
 class DownloadBot:
@@ -408,6 +410,8 @@ class DownloadBot:
     ) -> None:
         session.cancel_event = asyncio.Event()
         session.downloading = True
+        session.download_completed = 0
+        session.download_total = 0
         message_text = f"{summary}\nダウンロードを開始します…"
         keyboard = self._build_keyboard(
             request_id=session.request_id,
@@ -440,7 +444,29 @@ class DownloadBot:
             if session.cancel_event.is_set():
                 raise asyncio.CancelledError()
 
-            async def progress_callback(download_item: DownloadItem) -> None:
+            async def queue_callback(total_count: int) -> None:
+                session.download_total = total_count
+                session.download_completed = min(
+                    session.download_completed, total_count
+                )
+                await self._update_download_status(
+                    session=session,
+                    bot=bot,
+                    summary=summary,
+                )
+
+            async def progress_callback(
+                download_item: DownloadItem,
+                completed_count: int,
+                total_count: int,
+            ) -> None:
+                session.download_completed = completed_count
+                session.download_total = total_count
+                await self._update_download_status(
+                    session=session,
+                    bot=bot,
+                    summary=summary,
+                )
                 await self._handle_progress(
                     bot=bot,
                     chat_id=session.chat_id,
@@ -452,6 +478,7 @@ class DownloadBot:
                 completed = await self.gamdl_service.download_url(
                     url,
                     progress_callback=progress_callback,
+                    queue_callback=queue_callback,
                     cancel_event=session.cancel_event,
                 )
 
@@ -491,6 +518,32 @@ class DownloadBot:
         finally:
             session.downloading = False
             self.sessions.pop(session.request_id, None)
+
+    async def _update_download_status(
+        self,
+        *,
+        session: DownloadSession,
+        bot,
+        summary: str,
+    ) -> None:
+        if session.cancel_event.is_set():
+            return
+
+        total = session.download_total
+        if total <= 0:
+            return
+
+        text = f"{summary}\nダウンロード中…({session.download_completed}/{total})"
+        keyboard = self._build_keyboard(
+            request_id=session.request_id,
+            include_cancel=True,
+        )
+        await self._edit_status_message(
+            session,
+            bot=bot,
+            text=text,
+            reply_markup=keyboard,
+        )
 
     async def _handle_progress(
         self,

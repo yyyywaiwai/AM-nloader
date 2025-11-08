@@ -23,7 +23,8 @@ from gamdl.interface import (
 
 logger = logging.getLogger(__name__)
 
-ProgressCallback = Callable[[DownloadItem], Awaitable[None]]
+ProgressCallback = Callable[[DownloadItem, int, int], Awaitable[None]]
+QueueCallback = Callable[[int], Awaitable[None]]
 
 
 class GamdlServiceError(Exception):
@@ -139,6 +140,7 @@ class GamdlService:
         url: str,
         *,
         progress_callback: ProgressCallback | None = None,
+        queue_callback: QueueCallback | None = None,
         cancel_event: asyncio.Event | None = None,
     ) -> list[Path]:
         await self.ensure_ready()
@@ -157,8 +159,11 @@ class GamdlService:
         if not download_queue:
             raise GamdlServiceError("ダウンロード対象を取得できませんでした。")
 
+        total_items = len(download_queue)
+        if queue_callback:
+            await queue_callback(total_items)
         completed_paths: list[Path] = []
-        for queue_item in download_queue:
+        for index, queue_item in enumerate(download_queue, start=1):
             if cancel_event and cancel_event.is_set():
                 raise asyncio.CancelledError()
 
@@ -171,7 +176,7 @@ class GamdlService:
             completed_paths.append(final_path)
 
             if progress_callback:
-                await progress_callback(download_item)
+                await progress_callback(download_item, index, total_items)
 
         return completed_paths
 
