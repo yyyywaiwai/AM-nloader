@@ -1,31 +1,22 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import secrets
 import shlex
-import uuid
 import re
+import uuid
+from urllib.parse import quote
 from dataclasses import dataclass
-from io import BytesIO
 from pathlib import Path
 from typing import Any, Awaitable, Sequence
 
-import httpx
+import discord
 from gamdl.downloader.types import DownloadItem
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Update
-from telegram.constants import ChatAction
-from telegram.error import TelegramError
-from telegram.ext import (
-    Application,
-    CallbackQueryHandler,
-    CommandHandler,
-    ContextTypes,
-    MessageHandler,
-    filters,
-)
 
 from .config import BotSettings
+from .file_server import FileServer
 from .gamdl_service import GamdlService, GamdlServiceError
 from .itunes_search import (
     ItunesAlbumResult,
@@ -41,19 +32,93 @@ logger = logging.getLogger(__name__)
 class DownloadSession:
     request_id: str
     user_id: int
-    chat_id: int
-    message_id: int
+    channel_id: int
+    message: discord.Message
     cancel_event: asyncio.Event
     results: list[ItunesTrackResult | ItunesAlbumResult] | None = None
     awaiting_selection: bool = False
     downloading: bool = False
     search_header: str | None = None
-    selected_artwork_url: str | None = None
-    artwork_thumb_cache: bytes | None = None
-    artwork_thumb_url: str | None = None
     search_type: str = "track"
     download_total: int = 0
     download_completed: int = 0
+
+
+class DownloadSelect(discord.ui.Select):
+    def __init__(
+        self,
+        *,
+        bot: "DownloadBot",
+        session_id: str,
+        options: list[tuple[int, str]],
+    ) -> None:
+        select_options = [
+            discord.SelectOption(label=label[:100], value=str(index))
+            for index, label in options[:25]
+        ]
+        super().__init__(
+            placeholder="ダウンロード対象を選択…",
+            min_values=1,
+            max_values=1,
+            options=select_options,
+        )
+        self.bot_ref = bot
+        self.session_id = session_id
+
+    async def callback(self, interaction: discord.Interaction) -> None:  # type: ignore[override]
+        try:
+            index = int(self.values[0])
+        except (ValueError, IndexError):
+            await interaction.response.send_message(
+                "選択肢が無効です。",
+                ephemeral=True,
+            )
+            return
+
+        await self.bot_ref.handle_selection_interaction(
+            request_id=self.session_id,
+            index=index,
+            interaction=interaction,
+        )
+
+
+class DownloadView(discord.ui.View):
+    def __init__(
+        self,
+        *,
+        bot: "DownloadBot",
+        session_id: str,
+        selection_options: list[tuple[int, str]] | None = None,
+        include_cancel: bool = False,
+    ) -> None:
+        super().__init__(timeout=None)
+        self.bot_ref = bot
+        self.session_id = session_id
+
+        if selection_options:
+            self.add_item(
+                DownloadSelect(
+                    bot=bot,
+                    session_id=session_id,
+                    options=selection_options,
+                )
+            )
+
+        if include_cancel:
+            cancel_button = discord.ui.Button(
+                label="キャンセル",
+                style=discord.ButtonStyle.danger,
+                custom_id=f"cancel:{session_id}",
+            )
+
+            async def _cancel(interaction: discord.Interaction) -> None:
+                await self.bot_ref.handle_cancel_interaction(
+                    request_id=session_id,
+                    interaction=interaction,
+                )
+
+            cancel_button.callback = _cancel
+            self.add_item(cancel_button)
 
 
 class DownloadBot:
@@ -78,117 +143,224 @@ class DownloadBot:
         )
         self.sessions: dict[str, DownloadSession] = {}
         self.active_tasks: set[asyncio.Task[Any]] = set()
-        self.application = (
-            Application.builder()
-            .token(settings.telegram_token)
-            .post_shutdown(self._on_shutdown)
-            .build()
-        )
-        self.application.add_handler(CommandHandler("start", self.start_command))
-        self.application.add_handler(
-            CommandHandler(["download", "dl"], self.download_command)
-        )
-        self.application.add_handler(
-            MessageHandler(
-                filters.TEXT & (~filters.COMMAND),
-                self.freeform_message,
+        self.cleanup_task: asyncio.Task[Any] | None = None
+        self.allowed_mentions = discord.AllowedMentions.none()
+
+        intents = discord.Intents.default()
+        intents.message_content = self.settings.enable_message_content
+        self.client = discord.Client(intents=intents)
+        self.tree = discord.app_commands.CommandTree(self.client)
+        self._tree_synced = False
+
+        if settings.enable_file_server:
+            self.file_server = FileServer(
+                root=settings.output_dir,
+                host=settings.file_host,
+                port=settings.file_port,
+                url_prefix=settings.file_url_prefix,
             )
+        else:
+            self.file_server = None
+
+        @self.client.event
+        async def on_ready() -> None:
+            await self._on_ready()
+
+        @self.client.event
+        async def on_message(message: discord.Message) -> None:
+            await self._on_message(message)
+
+        @self.tree.command(
+            name="download",
+            description="Apple Music を検索または URL からダウンロードします",
         )
-        self.application.add_handler(
-            CallbackQueryHandler(self.cancel_callback, pattern=r"^cancel:")
+        @discord.app_commands.describe(
+            query="Apple Music の URL または検索キーワード",
+            album="アルバム検索を行う場合は true",
         )
-        self.application.add_handler(
-            CallbackQueryHandler(self.selection_callback, pattern=r"^select:")
-        )
+        async def download_command(
+            interaction: discord.Interaction,
+            query: str,
+            album: bool = False,
+        ) -> None:
+            await self._handle_slash_download(interaction, query, album)
 
     def run(self) -> None:
-        self.application.run_polling(allowed_updates=Update.ALL_TYPES)
+        asyncio.run(self._run())
 
-    async def start_command(
-        self,
-        update: Update,
-        context: ContextTypes.DEFAULT_TYPE,
-    ) -> None:
-        message = update.effective_message
-        if not message:
+    async def _run(self) -> None:
+        try:
+            if self.file_server:
+                await self.file_server.start()
+            self.cleanup_task = asyncio.create_task(self._cleanup_loop())
+            await self.client.start(self.settings.discord_token)
+        except discord.PrivilegedIntentsRequired as exc:
+            logger.error(
+                "Discord Message Content intent (or other privileged intent) is not enabled. "
+                "Enable it in the Developer Portal or set DISCORD_ENABLE_MESSAGE_CONTENT=false.",
+                exc_info=exc,
+            )
+            raise
+        finally:
+            if self.cleanup_task:
+                self.cleanup_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self.cleanup_task
+            if self.file_server:
+                await self.file_server.stop()
+            await self.gamdl_service.close()
+
+    async def _on_ready(self) -> None:
+        user = self.client.user
+        logger.info("Logged in as %s", user)
+        if not self._tree_synced:
+            try:
+                await self.tree.sync()
+                self._tree_synced = True
+                logger.info("Slash commands synced")
+            except discord.HTTPException as exc:
+                logger.error("Failed to sync commands: %s", exc)
+
+    async def _on_message(self, message: discord.Message) -> None:
+        if not self.settings.enable_message_content:
             return
-        await message.reply_text(
-            "Apple Music から音源をダウンロードしてこのチャットへ投稿します。\n"
-            "使い方:\n"
-            "- /download https://music.apple.com/... でURLを直接ダウンロード\n"
-            "- /download country=JP キーワード で検索→候補を選択してダウンロード\n"
-            "- クエリやURLだけ送っても同じ操作が可能です\n"
-            "URLとキーワードは同時指定できません。"
+        if message.author.bot:
+            return
+
+        content = (message.content or "").strip()
+        if not content:
+            return
+
+        if content.lower() in {"!start", "/start"}:
+            await message.channel.send(
+                self._usage_text(),
+                allowed_mentions=self.allowed_mentions,
+            )
+            return
+
+        should_handle = (
+            message.guild is None
+            or self._is_command_message(content)
+            or "music.apple.com" in content
         )
-
-    async def download_command(
-        self,
-        update: Update,
-        context: ContextTypes.DEFAULT_TYPE,
-    ) -> None:
-        args = context.args or []
-        await self._handle_download_request(
-            update=update,
-            context=context,
-            args=args,
-        )
-
-    async def freeform_message(
-        self,
-        update: Update,
-        context: ContextTypes.DEFAULT_TYPE,
-    ) -> None:
-        message = update.effective_message
-        if not message or not message.text or message.text.startswith("/"):
+        if not should_handle:
             return
 
-        text = message.text.strip()
-        if not text:
-            return
-
-        args = self._tokenize_text(text)
+        args = self._extract_args(content)
         if not args:
             return
 
         await self._handle_download_request(
-            update=update,
-            context=context,
+            author=message.author,
+            channel=message.channel,
             args=args,
         )
+
+    async def _handle_slash_download(
+        self,
+        interaction: discord.Interaction,
+        query: str,
+        album: bool,
+    ) -> None:
+        await interaction.response.defer(thinking=True, ephemeral=False)
+        args = self._tokenize_text(query)
+        if not args:
+            await interaction.followup.send(
+                "検索キーワードかApple MusicのURLを指定してください。",
+                allowed_mentions=self.allowed_mentions,
+            )
+            return
+
+        await self._handle_download_request(
+            author=interaction.user,
+            channel=interaction.channel,
+            args=args,
+            followup=interaction.followup,
+            search_type_override="album" if album else "track",
+        )
+
+    def _usage_text(self) -> str:
+        return (
+            "Apple Music から音源をダウンロードしてURLリンクを返す Discord ボットです。\n"
+            "使い方:\n"
+            "- /download <URL or キーワード> で開始 (サーバー/DM 両方対応)\n"
+            "- /download のオプション album=true でアルバム検索、指定なしは曲検索\n"
+            "- country=JP などを併用すると検索国を指定\n"
+            "- サーバーでは Apple Music の URL を含むメッセージにも反応します "
+            "(DISCORD_ENABLE_MESSAGE_CONTENT=true 時のみ)\n"
+            "URL とキーワードは同時指定できません。"
+        )
+
+    def _is_command_message(self, content: str) -> bool:
+        lowered = content.lower()
+        return lowered.startswith("!download") or lowered.startswith("/download") \
+            or lowered.startswith("!dl") or lowered.startswith("/dl")
+
+    def _extract_args(self, content: str) -> list[str]:
+        stripped = content.strip()
+        for prefix in ("!download", "/download", "!dl", "/dl"):
+            if stripped.lower().startswith(prefix):
+                remainder = stripped[len(prefix) :].strip()
+                return self._tokenize_text(remainder)
+        return self._tokenize_text(stripped)
 
     async def _handle_download_request(
         self,
         *,
-        update: Update,
-        context: ContextTypes.DEFAULT_TYPE,
+        author: discord.abc.User,
+        channel: discord.abc.Messageable,
         args: list[str],
+        followup: discord.Webhook | None = None,
+        search_type_override: str | None = None,
     ) -> None:
-        chat = update.effective_chat
-        user = update.effective_user
-        message = update.effective_message
-        if not (chat and user and message):
-            return
-
         query, url, country, search_type, error = self._parse_arguments(args)
+        if search_type_override in {"album", "track"}:
+            search_type = search_type_override
         if error:
-            await message.reply_text(error)
+            if followup:
+                await followup.send(
+                    error,
+                    allowed_mentions=self.allowed_mentions,
+                )
+            elif channel:
+                await channel.send(
+                    error,
+                    allowed_mentions=self.allowed_mentions,
+                )
+            else:
+                logger.warning("Cannot deliver error response: no channel/followup")
             return
-
-        await context.bot.send_chat_action(chat_id=chat.id, action=ChatAction.TYPING)
 
         request_id = secrets.token_urlsafe(8)
         cancel_event = asyncio.Event()
-        keyboard = self._build_keyboard(request_id=request_id, include_cancel=True)
-        status_message = await message.reply_text(
-            "リクエストを受け付けました。準備中…",
-            reply_markup=keyboard,
+        status_view = self._build_view(
+            request_id=request_id,
+            include_cancel=True,
         )
+        if followup:
+            status_message = await followup.send(
+                "リクエストを受け付けました。準備中…",
+                view=status_view,
+                allowed_mentions=self.allowed_mentions,
+                silent=True,
+                wait=True,
+            )
+        elif channel:
+            status_message = await channel.send(
+                "リクエストを受け付けました。準備中…",
+                view=status_view,
+                allowed_mentions=self.allowed_mentions,
+                silent=True,
+            )
+        else:
+            logger.warning("Cannot start request: no channel/followup")
+            return
 
         session = DownloadSession(
             request_id=request_id,
-            user_id=user.id,
-            chat_id=chat.id,
-            message_id=status_message.message_id,
+            user_id=author.id,
+            channel_id=status_message.channel.id,
+            message=status_message,
             cancel_event=cancel_event,
             search_type=search_type,
         )
@@ -200,107 +372,102 @@ class DownloadBot:
                 session=session,
                 url=url,
                 summary=summary,
-                bot=context.bot,
             )
             return
 
-        assert query is not None  # already validated when url is None
+        assert query is not None
         self._track_task(
             self._handle_search_flow(
                 session=session,
                 query=query,
                 country=country,
                 search_type=search_type,
-                bot=context.bot,
             )
         )
 
-    async def cancel_callback(
+    async def handle_cancel_interaction(
         self,
-        update: Update,
-        context: ContextTypes.DEFAULT_TYPE,
+        *,
+        request_id: str,
+        interaction: discord.Interaction,
     ) -> None:
-        query = update.callback_query
-        if not query or not query.data:
-            return
-
-        request_id = query.data.split(":", 1)[1]
         session = self.sessions.get(request_id)
         if not session:
-            await query.answer("このリクエストは見つかりません。", show_alert=True)
+            await interaction.response.send_message(
+                "このリクエストは見つかりません。",
+            )
             return
 
-        if not query.from_user or query.from_user.id != session.user_id:
-            await query.answer(
+        if interaction.user and interaction.user.id != session.user_id:
+            await interaction.response.send_message(
                 "このリクエストを操作できるのは実行者のみです。",
-                show_alert=True,
             )
             return
 
         if session.downloading:
             if session.cancel_event.is_set():
-                await query.answer("すでにキャンセル処理中です。", show_alert=False)
+                await interaction.response.send_message(
+                    "すでにキャンセル処理中です。",
+                )
                 return
             session.cancel_event.set()
-            await query.answer("キャンセルしています…", show_alert=False)
+            await interaction.response.send_message(
+                "キャンセルしています…",
+            )
             await self._edit_status_message(
                 session,
-                bot=context.bot,
                 text="キャンセル処理中…",
-                reply_markup=None,
+                view=None,
             )
             return
 
-        await query.answer("キャンセルしました。", show_alert=False)
+        await interaction.response.send_message(
+            "キャンセルしました。",
+        )
         self.sessions.pop(session.request_id, None)
         await self._edit_status_message(
             session,
-            bot=context.bot,
             text="キャンセルしました。",
-            reply_markup=None,
+            view=None,
         )
 
-    async def selection_callback(
+    async def handle_selection_interaction(
         self,
-        update: Update,
-        context: ContextTypes.DEFAULT_TYPE,
+        *,
+        request_id: str,
+        index: int,
+        interaction: discord.Interaction,
     ) -> None:
-        query = update.callback_query
-        if not query or not query.data:
-            return
-
-        try:
-            _, request_id, index_str = query.data.split(":", 2)
-        except ValueError:
-            return
-
         session = self.sessions.get(request_id)
         if not session:
-            await query.answer("このリクエストは見つかりません。", show_alert=True)
+            await interaction.response.send_message(
+                "このリクエストは見つかりません。",
+            )
             return
 
-        if not query.from_user or query.from_user.id != session.user_id:
-            await query.answer(
+        if interaction.user and interaction.user.id != session.user_id:
+            await interaction.response.send_message(
                 "このリクエストを操作できるのは実行者のみです。",
-                show_alert=True,
             )
             return
 
         if not session.awaiting_selection or not session.results:
-            await query.answer("現在選択できません。", show_alert=True)
+            await interaction.response.send_message(
+                "現在選択できません。",
+            )
             return
 
         try:
-            index = int(index_str)
             result = session.results[index]
-        except (ValueError, IndexError):
-            await query.answer("選択肢が無効です。", show_alert=True)
+        except (IndexError, ValueError):
+            await interaction.response.send_message(
+                "選択肢が無効です。",
+            )
             return
 
+        await interaction.response.send_message("ダウンロードを開始します。")
+
         session.awaiting_selection = False
-        session.selected_artwork_url = getattr(result, "artwork_url", None)
-        session.artwork_thumb_cache = None
-        session.artwork_thumb_url = None
         selection_summary = (
             f"{session.search_header or '検索結果'}\n"
             f"選択: {result.title} / {result.artist}"
@@ -309,12 +476,10 @@ class DownloadBot:
             track_count = getattr(result, "track_count", None)
             if track_count:
                 selection_summary += f"\n収録曲数: {track_count}"
-        await query.answer("ダウンロードを開始します。", show_alert=False)
         await self._start_download(
             session=session,
             url=result.view_url,
             summary=selection_summary,
-            bot=context.bot,
         )
 
     def _track_task(self, coro: Awaitable[Any]) -> None:
@@ -329,7 +494,6 @@ class DownloadBot:
         query: str,
         country: str | None,
         search_type: str,
-        bot,
     ) -> None:
         search_country = (country or self.settings.default_country).upper()
         try:
@@ -348,9 +512,8 @@ class DownloadBot:
         except ItunesSearchError as exc:
             await self._edit_status_message(
                 session,
-                bot=bot,
                 text=f"エラー: {exc}",
-                reply_markup=None,
+                view=None,
             )
             self.sessions.pop(session.request_id, None)
             return
@@ -361,9 +524,8 @@ class DownloadBot:
         if session.cancel_event.is_set():
             await self._edit_status_message(
                 session,
-                bot=bot,
                 text="キャンセルしました。",
-                reply_markup=None,
+                view=None,
             )
             self.sessions.pop(session.request_id, None)
             return
@@ -371,9 +533,8 @@ class DownloadBot:
         if not results:
             await self._edit_status_message(
                 session,
-                bot=bot,
                 text="検索結果が見つかりませんでした。",
-                reply_markup=None,
+                view=None,
             )
             self.sessions.pop(session.request_id, None)
             return
@@ -390,14 +551,13 @@ class DownloadBot:
         summary = (
             f"{session.search_header}\n"
             f"候補:\n{formatted}\n"
-            "下のボタンからダウンロード対象を選んでください。"
+            "ボタンからダウンロード対象を選んでください。"
         )
-        keyboard = self._build_selection_keyboard(session)
+        view = self._build_selection_view(session)
         await self._edit_status_message(
             session,
-            bot=bot,
             text=summary,
-            reply_markup=keyboard,
+            view=view,
         )
 
     async def _start_download(
@@ -406,29 +566,26 @@ class DownloadBot:
         session: DownloadSession,
         url: str,
         summary: str,
-        bot,
     ) -> None:
         session.cancel_event = asyncio.Event()
         session.downloading = True
         session.download_completed = 0
         session.download_total = 0
         message_text = f"{summary}\nダウンロードを開始します…"
-        keyboard = self._build_keyboard(
+        view = self._build_view(
             request_id=session.request_id,
             include_cancel=True,
         )
         await self._edit_status_message(
             session,
-            bot=bot,
             text=message_text,
-            reply_markup=keyboard,
+            view=view,
         )
         self._track_task(
             self._perform_download(
                 session=session,
                 url=url,
                 summary=summary,
-                bot=bot,
             )
         )
 
@@ -438,7 +595,6 @@ class DownloadBot:
         session: DownloadSession,
         url: str,
         summary: str,
-        bot,
     ) -> None:
         try:
             if session.cancel_event.is_set():
@@ -451,7 +607,6 @@ class DownloadBot:
                 )
                 await self._update_download_status(
                     session=session,
-                    bot=bot,
                     summary=summary,
                 )
 
@@ -464,12 +619,9 @@ class DownloadBot:
                 session.download_total = total_count
                 await self._update_download_status(
                     session=session,
-                    bot=bot,
                     summary=summary,
                 )
-                await self._handle_progress(
-                    bot=bot,
-                    chat_id=session.chat_id,
+                await self._announce_download(
                     download_item=download_item,
                     session=session,
                 )
@@ -482,38 +634,35 @@ class DownloadBot:
                     cancel_event=session.cancel_event,
                 )
 
-            if session.cancel_event.is_set():
-                final_text = f"{summary}\nキャンセルが完了しました。"
-            else:
-                final_text = f"{summary}\nダウンロード完了: {len(completed)}件"
+            final_text = (
+                f"{summary}\nキャンセルが完了しました。"
+                if session.cancel_event.is_set()
+                else f"{summary}\nダウンロード完了: {len(completed)}件"
+            )
 
             await self._edit_status_message(
                 session,
-                bot=bot,
                 text=final_text,
-                reply_markup=None,
+                view=None,
             )
         except asyncio.CancelledError:
             await self._edit_status_message(
                 session,
-                bot=bot,
                 text=f"{summary}\nキャンセル処理を完了しました。",
-                reply_markup=None,
+                view=None,
             )
         except GamdlServiceError as exc:
             await self._edit_status_message(
                 session,
-                bot=bot,
                 text=f"{summary}\nエラー: {exc}",
-                reply_markup=None,
+                view=None,
             )
         except Exception as exc:  # pragma: no cover - guard rail
             logger.exception("Unexpected error while processing download")
             await self._edit_status_message(
                 session,
-                bot=bot,
                 text=f"{summary}\n予期しないエラーが発生しました: {exc}",
-                reply_markup=None,
+                view=None,
             )
         finally:
             session.downloading = False
@@ -523,7 +672,6 @@ class DownloadBot:
         self,
         *,
         session: DownloadSession,
-        bot,
         summary: str,
     ) -> None:
         if session.cancel_event.is_set():
@@ -534,26 +682,23 @@ class DownloadBot:
             return
 
         text = f"{summary}\nダウンロード中…({session.download_completed}/{total})"
-        keyboard = self._build_keyboard(
+        view = self._build_view(
             request_id=session.request_id,
             include_cancel=True,
         )
         await self._edit_status_message(
             session,
-            bot=bot,
             text=text,
-            reply_markup=keyboard,
+            view=view,
         )
 
-    async def _handle_progress(
+    async def _announce_download(
         self,
         *,
-        bot,
-        chat_id: int,
         download_item: DownloadItem,
         session: DownloadSession,
     ) -> None:
-        final_path = self._prepare_flat_file(download_item)
+        final_path, lrc_path = self._prepare_flat_file(download_item)
         tags = download_item.media_tags
         title = getattr(tags, "title", None) if tags else None
         artist = getattr(tags, "artist", None) if tags else None
@@ -562,229 +707,100 @@ class DownloadBot:
         try:
             file_size = final_path.stat().st_size
         except FileNotFoundError:
-            await bot.send_message(
-                chat_id=chat_id,
-                text=f"{description}\nファイルを見つけられませんでした: {final_path}",
+            await session.message.channel.send(
+                f"{description}\nファイルを見つけられませんでした: {final_path}",
+                allowed_mentions=self.allowed_mentions,
             )
             return
 
-        if file_size > self.settings.max_upload_bytes:
-            size_mb = file_size / (1024 * 1024)
-            await bot.send_message(
-                chat_id=chat_id,
-                text=(
-                    f"{description}\n"
-                    f"ファイルサイズ {size_mb:.2f}MB のためTelegramにアップロードできません。"
-                    f" ローカルパス: {final_path}"
-                ),
-            )
-            return
-
-        audio_suffixes = {".m4a", ".mp3", ".aac", ".alac", ".flac", ".wav", ".ogg"}
-        thumb_bytes = await self._get_artwork_thumbnail(session, download_item)
-
-        uploaded = False
-        if final_path.suffix.lower() in audio_suffixes:
-            uploaded = await self._send_audio_with_thumb(
-                bot=bot,
-                chat_id=chat_id,
-                file_path=final_path,
-                description=description,
-                tags=tags,
-                thumb_bytes=thumb_bytes,
-            )
-        else:
-            uploaded = await self._send_document_fallback(
-                bot=bot,
-                chat_id=chat_id,
-                file_path=final_path,
-                description=description,
-            )
-
-        if uploaded:
-            try:
-                final_path.unlink()
-            except FileNotFoundError:
-                pass
-            except OSError as exc:
-                logger.warning("Failed to remove %s: %s", final_path, exc)
-
-    async def _send_audio_with_thumb(
-        self,
-        *,
-        bot,
-        chat_id: int,
-        file_path: Path,
-        description: str,
-        tags,
-        thumb_bytes: bytes | None,
-    ) -> bool:
-        kwargs = {}
-        if tags:
-            if getattr(tags, "artist", None):
-                kwargs["performer"] = tags.artist
-            if getattr(tags, "title", None):
-                kwargs["title"] = tags.title
-
-        thumb_file = None
-        if thumb_bytes:
-            thumb_file = InputFile(BytesIO(thumb_bytes), filename="artwork.jpg")
-
-        try:
-            with file_path.open("rb") as audio_fp:
-                await bot.send_audio(
-                    chat_id=chat_id,
-                    audio=InputFile(audio_fp, filename=file_path.name),
-                    caption=description,
-                    thumbnail=thumb_file,
-                    **kwargs,
-                )
-            return True
-        except TelegramError as exc:
-            await bot.send_message(
-                chat_id=chat_id,
-                text=(
-                    f"{description}\n"
-                    f"Telegramへのアップロードに失敗しました ({exc}). "
-                    f"パス: {file_path}"
-                ),
-            )
-            return False
-
-    async def _send_document_fallback(
-        self,
-        *,
-        bot,
-        chat_id: int,
-        file_path: Path,
-        description: str,
-    ) -> bool:
-        try:
-            with file_path.open("rb") as fp:
-                await bot.send_document(
-                    chat_id=chat_id,
-                    document=fp,
-                    filename=file_path.name,
-                    caption=description,
-                )
-            return True
-        except TelegramError as exc:
-            await bot.send_message(
-                chat_id=chat_id,
-                text=(
-                    f"{description}\n"
-                    f"Telegramへのアップロードに失敗しました ({exc}). "
-                    f"パス: {file_path}"
-                ),
-            )
-            return False
-
-    async def _get_artwork_thumbnail(
-        self,
-        session: DownloadSession,
-        download_item: DownloadItem,
-    ) -> bytes | None:
-        url = session.selected_artwork_url or self._derive_cover_url(download_item)
+        url = self._build_file_url(final_path)
         if not url:
-            return None
-
-        if (
-            session.artwork_thumb_cache
-            and session.artwork_thumb_url == url
-        ):
-            return session.artwork_thumb_cache
-
-        data = await self._fetch_artwork_bytes(url)
-        if data:
-            session.artwork_thumb_cache = data
-            session.artwork_thumb_url = url
-        return data
-
-    def _derive_cover_url(self, download_item: DownloadItem) -> str | None:
-        template = getattr(download_item, "cover_url_template", None)
-        if template:
-            return template
-
-        metadata = getattr(download_item, "media_metadata", None) or {}
-        artwork = metadata.get("artwork") if isinstance(metadata, dict) else None
-        if isinstance(artwork, dict):
-            return artwork.get("url") or artwork.get("url_template")
-        return None
-
-    async def _fetch_artwork_bytes(self, url: str) -> bytes | None:
-        best_data: bytes | None = None
-        async with httpx.AsyncClient(timeout=10) as client:
-            for size in (800, 600, 400, 300, 200):
-                prepared = self._prepare_artwork_url(url, size)
-                try:
-                    response = await client.get(prepared)
-                    response.raise_for_status()
-                except httpx.HTTPError:
-                    continue
-
-                data = response.content
-                if len(data) <= 200_000:
-                    return data
-                if best_data is None:
-                    best_data = data
-
-        return best_data if best_data and len(best_data) <= 200_000 else None
-
-    @staticmethod
-    def _prepare_artwork_url(url: str, size: int) -> str:
-        prepared = url
-        replacements = {
-            "{w}": str(size),
-            "{h}": str(size),
-            "{c}": "bb",
-            "{f}": "jpg",
-        }
-        for token, value in replacements.items():
-            prepared = prepared.replace(token, value)
-
-        pattern = r"/(\d+)x(\d+)(bb[a-zA-Z0-9\-]*)?/"
-        if re.search(pattern, prepared):
-            prepared = re.sub(
-                pattern,
-                lambda match: f"/{size}x{size}{match.group(3) or ''}/",
-                prepared,
-                count=1,
+            await session.message.channel.send(
+                f"{description}\nファイルURLを生成できませんでした。パス: {final_path}",
+                allowed_mentions=self.allowed_mentions,
             )
-        return prepared
+            return
 
-    def _prepare_flat_file(self, download_item: DownloadItem) -> Path:
+        size_mb = file_size / (1024 * 1024)
+        lines = [
+            f"{description}",
+            f"サイズ: {size_mb:.2f}MB",
+            f"**ダウンロードリンク:** [m4aリンク]({url})",
+        ]
+        if lrc_path:
+            lrc_url = self._build_file_url(lrc_path)
+            if lrc_url:
+                lines.append(f"**歌詞(LRC):** [lrcリンク]({lrc_url})")
+
+        await session.message.channel.send("\n".join(lines), allowed_mentions=self.allowed_mentions)
+
+    def _build_file_url(self, file_path: Path) -> str | None:
+        base = self.settings.public_base_url
+        if not base and self.file_server:
+            base = self.file_server.base_url
+        if not base:
+            return None
+        try:
+            relative = file_path.relative_to(self.settings.output_dir)
+        except ValueError:
+            relative = file_path.name
+        path_str = "/".join(relative.parts) if isinstance(relative, Path) else str(relative)
+        encoded = quote(path_str, safe="/")
+        return f"{base.rstrip('/')}/{encoded}"
+
+    def _prepare_flat_file(self, download_item: DownloadItem) -> tuple[Path, Path | None]:
         original_path = Path(download_item.final_path)
         if not original_path.exists():
-            return original_path
+            return original_path, None
 
         output_dir = self.settings.output_dir
         output_dir.mkdir(parents=True, exist_ok=True)
 
-        new_path = self._generate_unique_path(original_path.suffix)
+        target_dir = self._generate_unique_dir()
+        base_name = self._compose_filename(download_item, fallback_stem=original_path.stem)
+        new_path = target_dir / f"{base_name}{original_path.suffix or ''}"
 
         try:
             original_path.replace(new_path)
         except FileNotFoundError:
-            return original_path
+            return original_path, None
 
         download_item.final_path = str(new_path)
-        self._remove_lyrics_files(download_item, original_path, new_path)
+        lrc_path = self._handle_lyrics_files(download_item, original_path, new_path)
         self._cleanup_directory_tree(original_path.parent)
-        return new_path
+        return new_path, lrc_path
 
-    def _generate_unique_path(self, suffix: str) -> Path:
-        suffix = suffix or ""
+    def _generate_unique_dir(self) -> Path:
         while True:
-            candidate = self.settings.output_dir / f"{uuid.uuid4().hex}{suffix}"
-            if not candidate.exists():
-                return candidate
+            candidate = self.settings.output_dir / uuid.uuid4().hex
+            try:
+                candidate.mkdir(parents=True, exist_ok=False)
+            except FileExistsError:
+                continue
+            return candidate
 
-    def _remove_lyrics_files(
+    def _compose_filename(self, download_item: DownloadItem, *, fallback_stem: str) -> str:
+        tags = download_item.media_tags
+        title = getattr(tags, "title", None) if tags else None
+        album = getattr(tags, "album", None) if tags else None
+        raw = f"{album or 'Unknown Album'} - {title or fallback_stem}"
+        return self._safe_filename(raw)
+
+    def _safe_filename(self, name: str, *, max_length: int = 120) -> str:
+        cleaned = re.sub(r"[\\/:*?\"<>|]", "_", name).strip()
+        cleaned = re.sub(r"\s+", " ", cleaned)
+        if not cleaned:
+            return "file"
+        if len(cleaned) > max_length:
+            cleaned = cleaned[:max_length].rstrip()
+        return cleaned
+
+    def _handle_lyrics_files(
         self,
         download_item: DownloadItem,
         original_path: Path,
         new_path: Path,
-    ) -> None:
+    ) -> Path | None:
         candidates: set[Path] = set()
         synced_path = getattr(download_item, "synced_lyrics_path", None)
         if synced_path:
@@ -792,13 +808,27 @@ class DownloadBot:
         candidates.add(original_path.with_suffix(".lrc"))
         candidates.add(new_path.with_suffix(".lrc"))
 
+        if self.settings.disable_synced_lyrics:
+            for candidate in candidates:
+                try:
+                    candidate.unlink()
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    continue
+            return None
+
+        target = new_path.with_suffix(".lrc")
         for candidate in candidates:
-            try:
-                candidate.unlink()
-            except FileNotFoundError:
+            if not candidate.exists():
                 continue
+            try:
+                candidate.replace(target)
+                download_item.synced_lyrics_path = str(target)
+                return target
             except OSError:
                 continue
+        return None
 
     def _cleanup_directory_tree(self, start: Path) -> None:
         try:
@@ -816,54 +846,88 @@ class DownloadBot:
                 return
             current = current.parent.resolve()
 
+    async def _cleanup_loop(self) -> None:
+        interval = max(self.settings.file_cleanup_interval_minutes, 1)
+        while True:
+            await asyncio.sleep(interval * 60)
+            await self._cleanup_once()
+
+    async def _cleanup_once(self) -> None:
+        retention_seconds = max(self.settings.file_retention_days, 1) * 86400
+        now = asyncio.get_event_loop().time()
+        removed = 0
+        for entry in self.settings.output_dir.rglob("*"):
+            if not entry.is_file():
+                continue
+            try:
+                mtime = entry.stat().st_mtime
+            except OSError:
+                continue
+            if now - mtime < retention_seconds:
+                continue
+            try:
+                entry.unlink()
+                removed += 1
+            except OSError as exc:
+                logger.warning("Failed to delete expired file %s: %s", entry, exc)
+        # remove empty uuid directories
+        for entry in sorted(self.settings.output_dir.glob("*"), key=lambda p: len(p.parts), reverse=True):
+            if entry == self.settings.output_dir or not entry.is_dir():
+                continue
+            try:
+                entry.rmdir()
+            except OSError:
+                continue
+        if removed:
+            logger.info("Expired files cleaned up: %d", removed)
+
     async def _edit_status_message(
         self,
         session: DownloadSession,
         *,
-        bot,
         text: str,
-        reply_markup: InlineKeyboardMarkup | None,
+        view: discord.ui.View | None,
     ) -> None:
         try:
-            await bot.edit_message_text(
-                chat_id=session.chat_id,
-                message_id=session.message_id,
-                text=text,
-                reply_markup=reply_markup,
+            await session.message.edit(
+                content=text,
+                view=view,
+                allowed_mentions=self.allowed_mentions,
             )
-        except TelegramError as exc:
+        except discord.HTTPException as exc:
             logger.debug(
-                "Failed to edit status message (%s): %s", session.message_id, exc
+                "Failed to edit status message (%s): %s",
+                session.message.id,
+                exc,
             )
 
-    def _build_selection_keyboard(
+    def _build_selection_view(
         self,
         session: DownloadSession,
-    ) -> InlineKeyboardMarkup | None:
+    ) -> discord.ui.View | None:
         if not session.results:
-            return self._build_keyboard(
+            return self._build_view(
                 request_id=session.request_id,
                 include_cancel=True,
             )
 
-        buttons = [
-            InlineKeyboardButton(
-                text=(
-                    f"{idx + 1}. "
-                    f"{self._short_label(result.title, result.artist, kind=session.search_type)}"
-                ),
-                callback_data=f"select:{session.request_id}:{idx}",
+        labels: list[tuple[int, str]] = []
+        for idx, result in enumerate(session.results):
+            label = self._short_label(
+                result.title,
+                result.artist,
+                kind=session.search_type,
             )
-            for idx, result in enumerate(session.results)
-        ]
-        return self._build_keyboard(
+            labels.append((idx, f"{idx + 1}. {label}"))
+
+        return self._build_view(
             request_id=session.request_id,
-            selection_buttons=buttons,
+            selection_options=labels,
             include_cancel=True,
         )
 
-    @staticmethod
     def _short_label(
+        self,
         title: str,
         artist: str,
         *,
@@ -876,29 +940,21 @@ class DownloadBot:
             return label
         return label[: limit - 1] + "…"
 
-    def _build_keyboard(
+    def _build_view(
         self,
         *,
         request_id: str,
-        selection_buttons: list[InlineKeyboardButton] | None = None,
+        selection_options: list[tuple[int, str]] | None = None,
         include_cancel: bool,
-    ) -> InlineKeyboardMarkup | None:
-        rows: list[list[InlineKeyboardButton]] = []
-        if selection_buttons:
-            for button in selection_buttons:
-                rows.append([button])
-        if include_cancel:
-            rows.append(
-                [
-                    InlineKeyboardButton(
-                        text="キャンセル",
-                        callback_data=f"cancel:{request_id}",
-                    )
-                ]
-            )
-        if not rows:
+    ) -> discord.ui.View | None:
+        if not selection_options and not include_cancel:
             return None
-        return InlineKeyboardMarkup(rows)
+        return DownloadView(
+            bot=self,
+            session_id=request_id,
+            selection_options=selection_options,
+            include_cancel=include_cancel,
+        )
 
     def _tokenize_text(self, text: str) -> list[str]:
         cleaned = text.replace("\n", " ").strip()
@@ -935,14 +991,6 @@ class DownloadBot:
             if lowered.startswith("url="):
                 url = token.split("=", 1)[1]
                 continue
-            if lowered.startswith("type=") or lowered.startswith("kind="):
-                value = token.split("=", 1)[1].lower()
-                if value in {"album", "track", "song"}:
-                    search_type = "album" if value == "album" else "track"
-                continue
-            if lowered == "album":
-                search_type = "album"
-                continue
             if token.startswith("https://music.apple.com"):
                 url = token
                 continue
@@ -968,13 +1016,6 @@ class DownloadBot:
             )
 
         return query, url, country, search_type, None
-
-    async def _on_shutdown(self, _: Application) -> None:
-        for task in list(self.active_tasks):
-            task.cancel()
-        if self.active_tasks:
-            await asyncio.gather(*self.active_tasks, return_exceptions=True)
-        await self.gamdl_service.close()
 
 
 def main() -> None:

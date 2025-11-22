@@ -61,27 +61,34 @@ def _env_bool(name: str, default: bool) -> bool:
 
 @dataclass(slots=True)
 class BotSettings:
-    telegram_token: str
+    discord_token: str
     cookies_path: Path
     output_dir: Path
     temp_dir: Path
     default_country: str
     search_limit: int
     max_concurrent_downloads: int
-    max_upload_bytes: int
+    enable_message_content: bool
     language: str
     overwrite_existing: bool
     album_folder_template: str
     compilation_folder_template: str
     no_album_folder_template: str
     disable_synced_lyrics: bool
+    enable_file_server: bool
+    file_host: str
+    file_port: int
+    file_url_prefix: str
+    public_base_url: str | None
+    file_retention_days: int
+    file_cleanup_interval_minutes: int
 
     @classmethod
     def from_env(cls) -> "BotSettings":
-        token = os.getenv("TELEGRAM_BOT_TOKEN")
+        token = os.getenv("DISCORD_BOT_TOKEN")
         if not token:
             raise ValueError(
-                "Set TELEGRAM_BOT_TOKEN with your Telegram bot token."
+                "Set DISCORD_BOT_TOKEN with your Discord bot token."
             )
 
         cookies_path = Path(
@@ -95,7 +102,7 @@ class BotSettings:
         default_country = os.getenv("ITUNES_DEFAULT_COUNTRY", "US").upper()
         search_limit = _env_int("ITUNES_SEARCH_LIMIT", 5)
         max_concurrent_downloads = _env_int("GAMDL_MAX_CONCURRENT", 1)
-        upload_limit_mb = _env_int("TELEGRAM_UPLOAD_LIMIT_MB", 45)
+        enable_message_content = _env_bool("DISCORD_ENABLE_MESSAGE_CONTENT", True)
         language = os.getenv("APPLE_MUSIC_LANGUAGE", "en-US")
         overwrite_existing = _env_bool("GAMDL_OVERWRITE_EXISTING", False)
         album_folder_template = os.getenv("GAMDL_ALBUM_FOLDER_TEMPLATE", ".")
@@ -109,22 +116,40 @@ class BotSettings:
         )
         disable_synced_lyrics = _env_bool("GAMDL_NO_SYNCED_LYRICS", True)
 
+        enable_file_server = _env_bool("FILE_SERVER_ENABLED", True)
+        file_host = os.getenv("FILE_SERVER_HOST", "0.0.0.0")
+        file_port = _env_int("FILE_SERVER_PORT", 8080)
+        file_url_prefix = os.getenv("FILE_URL_PREFIX", "/files")
+        public_base_url = os.getenv("FILE_PUBLIC_BASE_URL")
+        file_retention_days = _env_int("FILE_RETENTION_DAYS", 2)
+        file_cleanup_interval_minutes = _env_int(
+            "FILE_CLEANUP_INTERVAL_MINUTES",
+            60,
+        )
+
         output_dir.mkdir(parents=True, exist_ok=True)
         temp_dir.mkdir(parents=True, exist_ok=True)
 
         return cls(
-            telegram_token=token,
+            discord_token=token,
             cookies_path=cookies_path,
             output_dir=output_dir,
             temp_dir=temp_dir,
             default_country=default_country,
             search_limit=search_limit,
             max_concurrent_downloads=max_concurrent_downloads,
-            max_upload_bytes=upload_limit_mb * 1024 * 1024,
+            enable_message_content=enable_message_content,
             language=language,
             overwrite_existing=overwrite_existing,
             album_folder_template=album_folder_template,
             compilation_folder_template=compilation_folder_template,
             no_album_folder_template=no_album_folder_template,
             disable_synced_lyrics=disable_synced_lyrics,
+            enable_file_server=enable_file_server,
+            file_host=file_host,
+            file_port=file_port,
+            file_url_prefix=file_url_prefix,
+            public_base_url=public_base_url,
+            file_retention_days=file_retention_days,
+            file_cleanup_interval_minutes=file_cleanup_interval_minutes,
         )

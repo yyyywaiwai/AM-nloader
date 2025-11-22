@@ -1,14 +1,15 @@
-# Telegram Apple Music Downloader Bot
+# Discord Apple Music Downloader Bot
 
-`python-telegram-bot` と `gamdl` を組み合わせて Apple Music の音源を Telegram チャットへ直接アップロードするボットです。  
-ディレクトリ名／Python モジュール名はどちらも `amnloader_telegrambot` です。
+`discord.py` と `gamdl` を組み合わせて Apple Music の音源をダウンロードし、自己ホストした URL を Discord に返すボットです。  \
+モジュール名はそのまま `amnloader_telegrambot` ですが、挙動は Discord 向けに書き直されています。
 
 ## 前提条件
 
 - Python 3.10+
 - `gamdl` の README に記載されている外部バイナリ（FFmpeg, mp4decrypt など）
 - Apple Music の `cookies.txt`（Netscape 形式）
-- Telegram Bot Token（[@BotFather](https://t.me/BotFather) で取得）
+- Discord Bot Token（[Developer Portal](https://discord.com/developers/applications) で取得し、Bot を有効化）
+- ダウンロード済みファイルを配信するために開くポート（既定: `8080`）または外向きのリバースプロキシ
 
 ## セットアップ
 
@@ -23,12 +24,19 @@ pip install -r amnloader_telegrambot/requirements.txt
 
 | 変数名 | 説明 | 既定値 |
 | --- | --- | --- |
-| `TELEGRAM_BOT_TOKEN` | Telegram ボットのトークン | **必須** |
+| `DISCORD_BOT_TOKEN` | Discord ボットのトークン | **必須** |
+| `DISCORD_ENABLE_MESSAGE_CONTENT` | Message Content Intent を使って通常メッセージにも反応するか | `true` |
 | `GAMDL_COOKIES_PATH` | Apple Music `cookies.txt` のパス | `./cookies.txt` |
 | `GAMDL_OUTPUT_DIR` | ダウンロード先 | `./downloads` |
 | `GAMDL_TEMP_DIR` | 一時ファイルの保存先 | `./tmp` |
 | `GAMDL_MAX_CONCURRENT` | 同時ダウンロード数 | `1` |
-| `TELEGRAM_UPLOAD_LIMIT_MB` | Telegram へアップできる最大サイズ (MB) | `45` |
+| `FILE_SERVER_ENABLED` | 組み込みの静的ファイルサーバーを起動するか | `true` |
+| `FILE_SERVER_HOST` | ファイルサーバーのバインドホスト | `0.0.0.0` |
+| `FILE_SERVER_PORT` | ファイルサーバーのポート | `8080` |
+| `FILE_URL_PREFIX` | ファイル公開パスのプレフィックス | `/files` |
+| `FILE_PUBLIC_BASE_URL` | 共有 URL に使うベース。リバースプロキシを挟む場合に指定 | `http://<host>:<port><prefix>` |
+| `FILE_RETENTION_DAYS` | ダウンロードファイルを保持する日数 | `2` |
+| `FILE_CLEANUP_INTERVAL_MINUTES` | 期限切れチェックの間隔（分） | `60` |
 | `GAMDL_ALBUM_FOLDER_TEMPLATE` | アルバムフォルダのテンプレート (`.` でフラット化) | `.` |
 | `GAMDL_COMPILATION_FOLDER_TEMPLATE` | コンピレーションフォルダテンプレート | `.` |
 | `GAMDL_NO_ALBUM_FOLDER_TEMPLATE` | アルバム情報がない場合のフォルダテンプレート | `.` |
@@ -44,14 +52,13 @@ pip install -r amnloader_telegrambot/requirements.txt
 python -m amnloader_telegrambot
 ```
 
-ボットをチャットへ招待し、`/download` コマンドでダウンロードを指示します。
+Discord でボットを DM するかサーバーに招待し、以下のように使います。
 
-- `/download https://music.apple.com/...` で URL を直接ダウンロード
-- `/download country=JP ocean eyes` のようにキーワードを渡すと iTunes Search API で候補表示 → ボタンで選択してからダウンロード
-- `/download type=album country=JP REFLECTION` のように `type=album` を付けるとアルバム検索になり、選択したアルバム全体をダウンロード
-- コマンドを省略してクエリや Apple Music の URL をそのまま送っても同じように処理されます
-- ダウンロードの進行メッセージには「キャンセル」ボタンが付き、ユーザー本人のみが操作できます
-- Telegram のファイルサイズ上限を超えた場合はローカルパスを案内し、アップロードに成功したファイルは直後にローカルからクリーンアップします
-- 音声は Telegram の audio として投稿され、アルバムアートがサムネイル（ファイルアイコン）に反映されます
+- スラッシュコマンド `/download <クエリ or Apple Music URL>` で処理を開始（DM でもサーバーでも利用可）。
+- `country=JP ocean eyes` のようにキーワードを渡すと iTunes Search API で候補を表示 → ボタンで選択してからダウンロード。
+- `type=album country=JP REFLECTION` のように `type=album` を付けるとアルバム検索になり、選択したアルバム全体をダウンロード。
+- DM では Apple Music の URL を含むメッセージにも反応します。サーバーではスラッシュコマンド経由を推奨しますが、Apple Music の URL を含む発言にも反応します。
+- 進行メッセージには「キャンセル」ボタンが付き、リクエスト送信者のみが操作できます。
+- ダウンロード完了ごとに自己ホストしたリンクを返信します。Discord へファイルをアップロードしません。ファイルは `GAMDL_OUTPUT_DIR` に残るので、不要になったら手動でクリーンアップしてください。
 
-> **ヒント**: `country=XX` の書式を省略すると `ITUNES_DEFAULT_COUNTRY` が利用されます。URL とキーワードは同時指定できません。`type=album`（または `album` の単語）を含めると検索対象がアルバムになります。コマンドを付けずにテキストを送信しても同様に処理されます。
+> **ヒント**: `FILE_PUBLIC_BASE_URL` を指定すると、リバースプロキシやトンネル（例: Cloudflare Tunnel, nginx）の公開 URL を使ってリンクを生成できます。指定しなければ組み込みサーバーの `http://<host>:<port><prefix>` が使われます。
